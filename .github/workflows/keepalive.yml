@@ -2,13 +2,21 @@ name: instabox-keepalive
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
-  workflow_dispatch:
+    - cron: '*/5 * * * *'   # backup path
+  workflow_dispatch:          # main path: chained self-dispatch, immune to scheduler skips
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: true
 
 jobs:
   wake:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -17,8 +25,7 @@ jobs:
       - name: Self-heal schedule (prevent 60-day auto-disable)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api -X PUT repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable || true
+        run: gh api -X PUT repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable || true
       - name: Check and wake machine (with retries)
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
@@ -30,18 +37,21 @@ jobs:
             echo "[$(date -u +%H:%M:%S)] attempt $attempt - machine state: $STATE"
             case "$STATE" in
               running|starting|pausing)
-                echo "machine alive ($STATE), nothing to do"; exit 0 ;;
+                echo "machine alive ($STATE), nothing to do"; break ;;
               suspended|stopped)
                 echo "machine $STATE - starting..."
                 if instabox start hermes 2>&1; then
-                  echo "started successfully"; exit 0
+                  echo "started successfully"; break
                 else
-                  echo "start failed - likely cooldown (409), backing off"
-                  sleep 90
+                  echo "start failed - likely cooldown (409), backing off"; sleep 90
                 fi ;;
-              *)
-                echo "unknown state: $STATE - retrying"; sleep 45 ;;
+              *) echo "unknown state: $STATE - retrying"; sleep 45 ;;
             esac
           done
-          echo "exiting after retries - next run in 5 min"
-          exit 0
+      - name: Chain next run (self-dispatch every ~5 min)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # align to the next 5-minute boundary, then trigger the next run
+          NOW=$(date +%s); WAIT=$((300 - NOW % 300)); sleep $WAIT
+          gh workflow run keepalive.yml -R ${{ github.repository }} --ref master
