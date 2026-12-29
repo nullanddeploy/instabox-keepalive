@@ -2,26 +2,46 @@ name: instabox-keepalive
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 jobs:
   wake:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Check and wake machine
+      - name: Self-heal schedule (prevent 60-day auto-disable)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api -X PUT repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable || true
+      - name: Check and wake machine (with retries)
         env:
           INSTABOX_API_KEY: ${{ secrets.INSTABOX_API_KEY }}
         run: |
           npm i -g instabox@latest >/dev/null 2>&1
-          instabox get hermes --json > box.json || true
-          STATE=$(jq -r '.state // "unknown"' box.json)
-          echo "machine state: $STATE"
-          if [ "$STATE" = "suspended" ] || [ "$STATE" = "stopped" ]; then
-            echo "waking machine..."
-            instabox start hermes || echo "start failed (likely cooldown) - will retry next run"
-          fi
+          for attempt in 1 2 3; do
+            instabox get hermes --json > box.json || true
+            STATE=$(jq -r '.state // "unknown"' box.json)
+            echo "[$(date -u +%H:%M:%S)] attempt $attempt - machine state: $STATE"
+            case "$STATE" in
+              running|starting|pausing)
+                echo "machine alive ($STATE), nothing to do"; exit 0 ;;
+              suspended|stopped)
+                echo "machine $STATE - starting..."
+                if instabox start hermes 2>&1; then
+                  echo "started successfully"; exit 0
+                else
+                  echo "start failed - likely cooldown (409), backing off"
+                  sleep 90
+                fi ;;
+              *)
+                echo "unknown state: $STATE - retrying"; sleep 45 ;;
+            esac
+          done
+          echo "exiting after retries - next run in 5 min"
+          exit 0
